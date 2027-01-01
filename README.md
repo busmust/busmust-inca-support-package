@@ -1,13 +1,23 @@
 # BUSMUST INCA J2534 Support Package
 
-[简体中文](README.zh-CN.md)
+[简体中文](README.zh-CN.md) · [1.1.0.1 release notes](CHANGELOG.md)
 
 For illustrated Chinese instructions, open the [BUSMUST INCA connection guide](先看这里_BUSMUST设备接入INCA指南.pdf).
 
-Connect local BUSMUST CAN / CAN FD ports to a Windows J2534 client. The package
-provides J2534 04.04 entry points, a configuration dialog and its matching BMAPI
-runtime. Install the normal BUSMUST USB driver separately. An INCA installation
+Connect local BUSMUST CAN and CAN FD ports to Windows J2534 clients. The package
+includes the J2534 05.00 provider, an INCA compatibility entry, the BUSMUST
+configuration dialog and the matching BMAPI runtime. Install the BUSMUST USB driver
+separately. An INCA installation
 and the licences for the INCA features you use remain your responsibility.
+
+The 05.00 provider exposes Classic CAN and CAN FD on separately named physical
+ports and supports ISO 15765 logical channels. Select the matching DLL for a
+client that uses native 05.00 discovery. The
+32-bit filename is `BMJ2534V0500_32.dll` and the 64-bit filename is `BMJ2534V0500_64.dll`.
+Each scanned name identifies one hardware port. Clients can open several ports
+at once and choose the nominal and data rates independently for each connection.
+INCA uses its existing BUSMUST supplier entry and the 04.04 application interface.
+The entry sends CAN, CAN FD and ISO 15765 traffic through the installed 05.00 provider.
 
 ## Download
 
@@ -24,18 +34,22 @@ Source mirror: [Gitee](https://gitee.com/busmust/busmust-inca-support-package).
 2. Double-click `Install.cmd` and accept the Windows administrator prompt.
    No connected hardware is required for installation.
 3. Start INCA using its original shortcut. Add a J2534 system and select
-   **BUSMUST - BMJ2534**. Keep the API version at **04.04**.
+   **BUSMUST - BMJ2534**. Keep the API version at **0404** and click **Apply**.
 4. Use INCA's external device configuration button to open
    **BUSMUST J2534 Device Configuration**. Use **Auto** for exactly one available
    physical CAN/CAN FD channel, or **Manual** to select one complete channel name,
-   for example `BM-USB-XL4(10356) CH2`.
+   for example `BM-USB-XL4(serial number) CH2`.
 5. Choose **Off** or **120 Ω** termination to match your physical bus. **Save**
-   closes the dialog. The selection takes effect the next time the hardware is opened.
+   closes the dialog. The channel selection takes effect the next time the hardware is opened.
+   **Driver API** uses the highest compatible installed backend by default. To switch
+   to a different installed backend, choose it, save, then restart INCA.
+6. Check the bit rates in INCA and press `F3` to initialise the hardware. Run the experiment,
+   press `F11` to start measurement and `F9` to stop it.
 
 You can also open the configuration dialog from the Windows Start menu under
 **BUSMUST**. Do not enable an additional terminator if the bus is already correctly
 terminated. Mode and termination are saved per Windows user; Manual also saves
-the exact UID/physical port.
+the selected device and physical port.
 
 Fresh installations use `%ProgramW6432%\BUSMUST\INCA-J2534`. New packages automatically
 update an existing registered BUSMUST installation in its current directory. Keep the PDF
@@ -63,11 +77,11 @@ Without configuration, the default is **Auto with termination Off**. Every Open
 resolves Auto once: exactly one available local physical CAN/CAN FD channel is
 used; zero fails as disconnected and more than one requires Manual selection.
 One four-channel device counts as four; two single-channel devices count as two.
-Auto never saves the resolved UID, so after Close you can replace single-channel
+Auto does not bind to a device, so after Close you can replace single-channel
 device A with B and open again without configuration. Auto can save its own
 Off/120-ohm choice. An active connection never hot-switches to a replacement.
 
-**Manual** saves one exact UID/port and fails if it is absent, even if another
+**Manual** saves the selected device and port and fails if it is absent, even if another
 unique device is available. Only Save of a different Manual choice or a return to
 Auto changes that binding. Corrupt or unreadable settings return an error.
 Release the hardware before changing settings, then reinitialise it as described below.
@@ -103,15 +117,26 @@ separately below; an unlisted combination is not claimed as tested.
 
 This package connects to INCA through J2534 and does not provide a native ES582
 interface. Use one physical port per INCA experiment. A standard J2534 client can
-select an exact UID/port explicitly; its concurrency limits depend on that client.
+select a device and port explicitly; its concurrency limits depend on that client.
 
 ## Features and boundaries
 
+* If you use vendor extensions, update the application and its libraries before updating the driver.
+* The optional listen-only extension for the 05.00 provider is available
+  on all local physical CAN ports listed by the provider. Request it at
+  connect time. The driver sets and reads back the controller mode. If it
+  cannot confirm passive mode, the connection fails. The controller receives
+  Classic CAN or, on FD-capable ports, ISO CAN FD without sending ACKs.
+  Writes, periodic transmission and logical ISO-TP channels are disabled.
+  On ports with termination control, without an explicit setting, passive connections start with termination
+  off. Setting 120 ohms on the channel does not leave listen-only mode.
+  Reopening normally uses the saved normal setting.
+* Software termination control and physical transmit confirmation depend on the port.
+  Queue acceptance alone does not confirm transmission.
 * Classic CAN and CAN FD monitoring; ISO-TP for Classic CAN and CAN FD.
 * INCA XCP and UDS use the application's corresponding features and licences.
   UDS in ODX-LINK requires the appropriate ETAS licence and a consistent project.
-* CAN FD extensions include SAE `FD_CAN_PS` / `FD_ISO15765_PS` and GM
-  `CAN_FD_PS` / `ISO15765_FD_PS`. GM refers to General Motors' extension namespace.
+* CAN FD supports SAE and GM (General Motors) extensions.
   This package does not include SAE
   or GM standards publications or claim their certification.
 * Raw CAN FD uses legal payload sizes up to 64 bytes. ISO-TP handles segmented
@@ -124,23 +149,18 @@ select an exact UID/port explicitly; its concurrency limits depend on that clien
   data applies only to CAN FD and is disabled for Classic-only hardware.
 * Saved custom values bind to that exact Manual channel and are read at the next
   hardware Open, without changing an active connection. CAN starts with this
-  value and still accepts later INCA / standard `BIT_SAMPLE_POINT` changes.
+  value and still accepts later sample point changes in INCA.
   CAN FD uses both Config values.
 * Hardware rejection or readback outside tolerance returns an error and restores
   the previous settings; failed recovery requires Close/Open. INCA 7.4.3's original
   FD sample-point display is not synchronised with Config and does not confirm
-  applied hardware values. For troubleshooting, `CONFIG_APPLIED` contains requested
-  and actual values; `CONFIG_REJECTED` records failures. Routine configuration
-  does not require reading logs. Set CAN FD sampling points through Config;
-  the standard `BIT_SAMPLE_POINT` parameter is unsupported for CAN FD.
-* Raw CAN/CAN FD periodic and ordinary writes share arrival order. Each periodic message has at
-  most one pending job. Overload skips missed cycles instead of accumulating or
-  catching up an unbounded backlog, so the actual interval can increase.
-* Bus-Off recovery is bounded per port. Persistent failure requires reconnecting
-  that channel; it does not endlessly resend requests or close other ports.
-* On firmware that rejects directional TX clearing, the provider cancels its
-  software queue locally. A frame already submitted to old hardware can remain;
-  a successful software clear is not proof of physical withdrawal of that frame.
+  applied hardware values. For troubleshooting, the logs show requested and actual
+  values and record failures. Routine configuration does not require reading logs.
+  Set CAN FD sampling points through Config.
+* Raw CAN/CAN FD periodic and ordinary writes share arrival order. Under
+  overload, missed cycles are skipped and the actual interval can increase.
+* If communication does not resume after a bus fault is cleared, press `F3`
+  in INCA to reinitialise the affected channel. Native 05.00 applications must recover the channel themselves.
 
 ## Remove, update and troubleshooting
 
@@ -179,7 +199,7 @@ different root does not take ownership of an existing provider from the first ro
 By default, diagnostics are written under the current user's
 `%LOCALAPPDATA%\BUSMUST\J2534\Logs`. Retain matching `BMJ2534-*.jsonl`, `.1`
 and `.2` files with the INCA version, monitor log and reproduction steps.
-Records identify the runtime/BMAPI hashes, UID/port, model/SN/firmware, applied
+Records identify the software version, device and port, model/SN/firmware, applied
 configuration, connection/close results, errors and low-frequency counters.
 They do not dump message payloads, but can include user paths and device IDs.
 
@@ -188,22 +208,13 @@ retained. Logs have capacity and rate limits and are not a complete message
 capture. Process failure, I/O failure or throttling can lose records.
 An unwritable log directory does not affect communication results.
 
-Support may disable logging with DWORD `FileLogEnabled=0` in the 64-bit view of
-`HKCU\Software\BUSMUST\J2534`; delete it or set it to 1 to restore the default.
-Changes apply on the next device open. Stopping measurement or closing Config
+Stopping measurement or closing Config
 does not release an active channel; follow the reconfiguration steps above.
 
-## Source, licences and verification
+## Source and licences
 
 [LICENSE](LICENSE) is Apache-2.0 for BUSMUST-authored source, scripts and documents.
 [NOTICE](NOTICE) and [THIRD_PARTY.md](THIRD_PARTY.md) identify retained upstream terms.
 The supplied `BMAPI.dll` retains its own SDK licence under `licenses/BMAPI/`.
 ETAS software, licences and third-party standards are
 not redistributed. No ETAS binary modification is required.
-
-Developers: `Build-Native.ps1` consumes external BMAPI headers. Set the BMJ2534
-product version in `native/J2534/BMJ2534.Version.props`.
-See [public regression](tests/README.md) for the independently buildable mock tests.
-`Build-SupportPackage.ps1` assembles an installation package from matching
-runtime and licence inputs. Its `payload.json` records SHA-256 hashes for DLL
-integrity checks; accompanying documents are excluded from the installation manifest.

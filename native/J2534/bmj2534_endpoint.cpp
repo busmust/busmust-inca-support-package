@@ -1,12 +1,18 @@
 // Generic installed entry; all transport state stays in the shared standard core.
 #include "bmj2534.h"
+#include "bmj2534_timing.h"
 #include "bmj2534_private.h"
+#include "bmj2534_compat05.h"
+#include "bmj2534_provider_catalog.h"
 #include <intrin.h>
 #include <cstdio>
 #include <new>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#ifndef _WIN64
+#include <mutex>
+#endif
 
 namespace {
 using U=unsigned long;
@@ -60,35 +66,95 @@ bool incaDefaultCaller(void* address) {
     return name && _stricmp(name,"J2534OCD_DefaultPacking.dll")==0;
 }
 #endif
+#ifndef _WIN64
+// Presence-only capability for launchers inspecting the mapped image.
+#pragma comment(linker,"/export:J2534ExtIncaSessionV1=_J2534ExtIncaSessionV1@0")
+extern "C" DWORD WINAPI J2534ExtIncaSessionV1() { return 1; }
+
+// Only the launcher-owned target can opt into the companion installed beside
+// this endpoint. Never take a library path from a client or the environment.
+enum class SessionRoute { Ordinary, Managed, Invalid };
+SessionRoute sessionRoute() {
+    wchar_t token[33]={};
+    const DWORD length=GetEnvironmentVariableW(L"J2534_INCA_SESSION",token,_countof(token));
+    const bool marked=length || GetLastError()!=ERROR_ENVVAR_NOT_FOUND;
+    wchar_t key[64]={};
+    swprintf_s(key,L"Local\\J2534.INCA.1.%lu",GetCurrentProcessId());
+    HANDLE mapping=OpenFileMappingW(FILE_MAP_READ,FALSE,key);
+    if(!mapping)
+        return !marked && GetLastError()==ERROR_FILE_NOT_FOUND ? SessionRoute::Ordinary : SessionRoute::Invalid;
+    const auto expected=static_cast<const char*>(MapViewOfFile(mapping,FILE_MAP_READ,0,0,32));
+    bool valid=expected && length==32 && wcsspn(token,L"0123456789abcdef")==32;
+    for(size_t i=0;valid && i<32;++i) valid=token[i]==expected[i];
+    if(expected) UnmapViewOfFile(expected);
+    CloseHandle(mapping);
+    return valid ? SessionRoute::Managed : SessionRoute::Invalid;
+}
+SessionRoute route() {
+    static const auto selected=sessionRoute();
+    return selected;
+}
+#endif
+struct ProviderSelection {
+    std::wstring path;
+    bool modern=false;
+};
+ProviderSelection providerSelection() {
+    const auto directory=bmj::adjacentRuntimeDirectory(reinterpret_cast<const void*>(&PassThruOpen));
+    if(directory.empty()) return {};
+    ProviderSelection selected;
+#ifndef _WIN64
+    if(route()==SessionRoute::Managed) {
+        selected.path=directory+L"J2534IncaBridge.dll";
+        return selected;
+    }
+#endif
+    const auto catalog=bmj::installedBackends(directory);
+    if(catalog.compatibilityInstalled) {
+        const auto* backend=catalog.selected();
+        if(backend) { selected.path=backend->library; selected.modern=true; }
+        return selected;
+    }
+#ifdef _WIN64
+    selected.path=directory+L"BMJ2534.dll";
+#else
+    selected.path=directory+L"BMJ25332.dll";
+#endif
+    return selected;
+}
 const char* const exports[]={
     "PassThruOpen","PassThruClose","PassThruConnect","PassThruDisconnect",
     "PassThruReadMsgs","PassThruWriteMsgs","PassThruStartPeriodicMsg","PassThruStopPeriodicMsg",
     "PassThruStartMsgFilter","PassThruStopMsgFilter","PassThruSetProgrammingVoltage",
-    "PassThruReadVersion","PassThruGetLastError","PassThruIoctl"
+    "PassThruReadVersion","PassThruGetLastError","PassThruIoctl","J2534ExtConfigureCanTimingV1"
 };
 struct Core {
     HMODULE module=nullptr;
+    bool modern=false;
     FARPROC functions[_countof(exports)]={};
     Core() {
-        HMODULE entry=nullptr; wchar_t path[32768]={};
-        if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCWSTR>(&PassThruOpen),&entry)) {
-            fail(ERR_FAILED,"Cannot locate the endpoint entry module"); return;
+#ifndef _WIN64
+        if(route()==SessionRoute::Invalid) {
+            fail(ERR_FAILED,"Invalid INCA session. Please restart INCA from the original launcher.");
+            return;
         }
-        const DWORD length=GetModuleFileNameW(entry,path,_countof(path));
-        if(!length || length>=_countof(path)) { fail(ERR_FAILED,"Cannot locate the endpoint entry directory"); return; }
-        std::wstring filename(path,length);
-        filename.resize(filename.find_last_of(L"\\/")+1);
-#ifdef _WIN64
-        filename+=L"BMJ2534.dll";
-#else
-        filename+=L"BMJ25332.dll";
 #endif
-        module=LoadLibraryExW(filename.c_str(),nullptr,LOAD_WITH_ALTERED_SEARCH_PATH);
+        static const ProviderSelection selection=providerSelection();
+        if(selection.path.empty()) { fail(ERR_FAILED,"Invalid J2534 compatibility backend declaration"); return; }
+        modern=selection.modern;
+        module=LoadLibraryExW(selection.path.c_str(),nullptr,LOAD_WITH_ALTERED_SEARCH_PATH);
         if(!module) { fail(ERR_FAILED,"Cannot load the matching J2534 core beside this endpoint entry"); return; }
+        if(modern) {
+            if(!bmj::compatibleBackendExports(module)) {
+                fail(ERR_FAILED,"The native J2534 core lacks a required compatibility export");
+                FreeLibrary(module);
+                module=nullptr;
+            }
+            return;
+        }
         for(size_t i=0;i<_countof(exports);++i) {
             functions[i]=GetProcAddress(module,exports[i]);
-            if(!functions[i]) {
+            if(!functions[i] && i<14) {
                 fail(ERR_FAILED,"The J2534 core is missing a standard export");
                 FreeLibrary(module); module=nullptr; return;
             }
@@ -98,12 +164,70 @@ struct Core {
     Core(const Core&)=delete;
     Core& operator=(const Core&)=delete;
 };
+#ifndef _WIN64
+// A managed session has one device. Its bridge owns the handle table, so
+// keep one module reference between successful Open and matching Close.
+struct SessionModule {
+    std::mutex mutex;
+    HMODULE retained=nullptr;
+};
+SessionModule& sessionModule() {
+    static SessionModule instance;
+    return instance;
+}
+#endif
+template<class T> struct CompatibilitySignature;
+template<class Result,class... Args>
+struct CompatibilitySignature<Result (WINAPI*)(Args...)> {
+    using Function=Result (*)(HMODULE,Args...);
+};
+void compatibilityError(long result) {
+    switch(result) {
+        case ERR_TIMEOUT: fail(result,"The queued transmission timed out or failed"); break;
+        case ERR_INVALID_CHANNEL_ID: fail(result,"The requested J2534 channel is closed or unknown"); break;
+        case ERR_CHANNEL_IN_USE: fail(result,"The physical channel is already in use or still needs configuration"); break;
+        case ERR_NO_FLOW_CONTROL: fail(result,"The segmented ISO 15765 request needs a matching flow-control filter"); break;
+        case ERR_INVALID_IOCTL_VALUE: fail(result,"Invalid J2534 channel configuration value"); break;
+        case ERR_INVALID_MSG: fail(result,"Invalid J2534 message or address format"); break;
+        default: snprintf(lastError,sizeof(lastError),"J2534 compatibility call returned 0x%02lX",result); break;
+    }
+}
 template<typename Function,typename... Args>
 long forward(size_t index,Args... args) {
     try {
         Core core;
         if(!core.module) return ERR_FAILED;
-        const long result=reinterpret_cast<Function>(core.functions[index])(args...);
+        long result;
+#ifndef _WIN64
+        SessionModule* session=nullptr;
+        std::unique_lock<std::mutex> lock;
+        if(route()==SessionRoute::Managed && (index==0 || index==1)) {
+            session=&sessionModule();
+            lock=std::unique_lock<std::mutex>(session->mutex);
+            if(index==0 && session->retained)
+                return fail(ERR_FAILED,"The managed device is already open");
+        }
+#endif
+        if(core.modern) {
+            using Entry=typename CompatibilitySignature<Function>::Function;
+            result=reinterpret_cast<Entry>(bmj::compatibility05Function(index))(core.module,args...);
+            if(result) compatibilityError(result);
+            return result;
+        } else {
+            if(!core.functions[index]) return fail(ERR_NOT_SUPPORTED,"The core does not support channel timing");
+            result=reinterpret_cast<Function>(core.functions[index])(args...);
+        }
+#ifndef _WIN64
+        if(session && result==STATUS_NOERROR) {
+            if(index==0) {
+                session->retained=core.module;
+                core.module=nullptr;
+            } else if(session->retained) {
+                FreeLibrary(session->retained);
+                session->retained=nullptr;
+            }
+        }
+#endif
         if(result!=STATUS_NOERROR) {
             char message[80]={};
             if(reinterpret_cast<decltype(&PassThruGetLastError)>(core.functions[12])(message)==STATUS_NOERROR)
@@ -141,6 +265,9 @@ long WINAPI PassThruGetLastError(char* output) {
     if(!output) return ERR_NULL_PARAMETER;
     strcpy_s(output,80,lastError);
     return STATUS_NOERROR;
+}
+extern "C" int32_t WINAPI J2534ExtConfigureCanTimingV1(uint32_t id,uint32_t phases,ProviderCanTimingV1* timing) {
+    return forward<decltype(&J2534ExtConfigureCanTimingV1)>(14,id,phases,timing);
 }
 long WINAPI PassThruIoctl(U id,U ioctl,void* input,void* output) {
 #ifdef _WIN64

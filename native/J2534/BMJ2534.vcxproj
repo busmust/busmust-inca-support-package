@@ -47,7 +47,10 @@
     <ClCompile Include="bmj2534_log.cpp" />
     <ClCompile Include="bmj2534_backend.cpp" />
     <ClCompile Include="bmj2534_isotp.cpp" />
-    <ClCompile Include="third_party\isotp-c\isotp.c" />
+    <ClCompile Include="third_party\isotp-c\isotp.c">
+      <!-- Keep the upstream C bit-field layout confined to this translation unit. -->
+      <DisableSpecificWarnings>4214;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+    </ClCompile>
     <ClInclude Include="bmj2534.h" />
     <ClInclude Include="bmj2534_log.h" />
     <ClInclude Include="bmj2534_backend.h" />

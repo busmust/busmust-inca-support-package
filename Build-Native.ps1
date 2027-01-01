@@ -24,8 +24,6 @@ $output = [IO.Path]::GetFullPath($OutputDirectory).TrimEnd('\','/')
 $checkout = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\','/')
 if ($output -eq $checkout -or $output.StartsWith($checkout+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Build outside the source checkout.' }
 if ((Test-Path -LiteralPath $output) -and @(Get-ChildItem -LiteralPath $output -Force).Count) { throw 'Preserve previous build output; choose an empty directory.' }
-$volume = New-Object IO.DriveInfo([IO.Path]::GetPathRoot($output))
-if ($volume.AvailableFreeSpace -lt 20GB -or $volume.AvailableFreeSpace/[double]$volume.TotalSize -lt 0.05) { throw 'Output volume needs 20GB and 5% free space.' }
 if (-not $MSBuildPath) {
     $command = Get-Command MSBuild.exe -ErrorAction SilentlyContinue
     if ($command) { $MSBuildPath = $command.Source }
@@ -40,8 +38,11 @@ if (-not $MSBuildPath) {
 $MSBuildPath = (Resolve-Path -LiteralPath $MSBuildPath).Path
 New-Item -ItemType Directory -Path $output -Force | Out-Null
 $records = @()
+$catalog = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'native/J2534/Providers.psd1')
 foreach ($arch in @($Architecture | Select-Object -Unique)) {
-    foreach ($project in @('BMJ2534','BMJ2534Endpoint','BMJ2534Config')) {
+    $runtimeArch = if ($arch -eq 'Win32') { 'x86' } else { 'x64' }
+    foreach ($build in $catalog.Builds) {
+        $project = $build.Project
         $destination = Join-Path $output $arch
         $intermediate = Join-Path $output ('obj/'+$arch+'/'+$project)
         New-Item -ItemType Directory -Path $destination,$intermediate -Force | Out-Null
@@ -53,15 +54,12 @@ foreach ($arch in @($Architecture | Select-Object -Unique)) {
             '/fileLogger',('/fileLoggerParameters:LogFile='+$log+';Encoding=UTF-8;Verbosity=normal'))
         & $MSBuildPath @arguments
         if ($LASTEXITCODE -ne 0) { throw "Native build failed: $arch/$project; see $log" }
-        $name = if ($project -eq 'BMJ2534' -and $arch -eq 'Win32') { 'BMJ25332.dll' }
-                elseif ($project -eq 'BMJ2534Config') { 'BMJ2534Config.exe' }
-                else { $project+'.dll' }
+        $name = $build[$runtimeArch]
         $artifact = Join-Path $destination $name
         if (-not (Test-Path -LiteralPath $artifact -PathType Leaf)) { throw "Build output missing: $artifact" }
         $records += [pscustomobject]@{ Architecture=$arch; File=$name; Sha256=(Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash; Log=$log }
     }
 }
-if ($volume.AvailableFreeSpace -lt 20GB -or $volume.AvailableFreeSpace/[double]$volume.TotalSize -lt 0.05) { throw 'Output volume fell below its free-space threshold.' }
 [pscustomobject]@{ Result='BUILT_PENDING_ACCEPTANCE'; BMJ2534Version=$productVersion; BMJ2534VersionSourceSha256=(Get-FileHash -LiteralPath $versionFile -Algorithm SHA256).Hash; BMAPIHeaderSha256=(Get-FileHash -LiteralPath (Join-Path $sdk 'bmapi.h') -Algorithm SHA256).Hash; Artifacts=$records } |
     ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $output 'native-build.json') -Encoding utf8
 Write-Output ('Native Release build complete: '+$output)

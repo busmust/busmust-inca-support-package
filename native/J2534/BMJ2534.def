@@ -13,3 +13,4 @@ EXPORTS
     PassThruReadVersion @12
     PassThruGetLastError @13
     PassThruIoctl @14
+    J2534ExtConfigureCanTimingV1 @128

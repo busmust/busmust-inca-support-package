@@ -43,6 +43,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="BMJ2534Config.cpp" />
+    <ClCompile Include="bmj2534_provider_catalog.cpp" />
     <ClCompile Include="bmj2534_backend.cpp" />
     <ClInclude Include="bmj2534.h" />
     <ClInclude Include="bmj2534_backend.h" />

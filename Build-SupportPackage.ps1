@@ -16,14 +16,22 @@ Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Management/Micros
 $output=[IO.Path]::GetFullPath($OutputDirectory).TrimEnd('\','/')
 if($output.Length -lt 8 -or $output.StartsWith(($PSScriptRoot+'\'),[StringComparison]::OrdinalIgnoreCase) -or $output -eq $PSScriptRoot) { throw 'Use a dedicated output directory outside the source checkout.' }
 if((Test-Path -LiteralPath $output) -and @(Get-ChildItem -LiteralPath $output -Force).Count) { throw 'Preserve existing package output.' }
-$volume=New-Object IO.DriveInfo([IO.Path]::GetPathRoot($output))
-if($volume.AvailableFreeSpace -lt 20GB -or $volume.AvailableFreeSpace/[double]$volume.TotalSize -lt 0.05) { throw 'Package output volume needs 20GB and 5% free space.' }
 $zip=$output+'.zip'
 if($CreateZip -and (Test-Path -LiteralPath $zip)){throw 'Preserve the existing ZIP.'}
+$catalogPath=Join-Path $NativeComponentRoot 'Providers.psd1'
+$catalog=Import-PowerShellDataFile -LiteralPath $catalogPath
+$providerProjects=@($catalog.DirectLoadProjects)+@(foreach($provider in $catalog.Providers.Values){$provider.Library;$provider.Dependencies})
+if(-not $providerProjects.Count -or @($providerProjects | Where-Object {$_ -notin $catalog.Builds.Project}).Count){
+    throw 'Provider declarations refer to an unknown build project.'
+}
+$runtimeFiles=@{}
 foreach($folder in @('x64','Win32')) {
     $runtime=Join-Path $RuntimeRoot $folder
-    $core=if($folder -eq 'x64'){'BMJ2534.dll'}else{'BMJ25332.dll'}
-    foreach($name in @($core,'BMJ2534Endpoint.dll','BMJ2534Config.exe','BMAPI.dll')) {
+    $runtimeArch=if($folder -eq 'Win32'){'x86'}else{'x64'}
+    $runtimeFiles[$folder]=@($catalog.Builds | Where-Object {$_.Project -in $providerProjects} |
+        ForEach-Object {$_[$runtimeArch]})+@($catalog.ConfigApplication)+@($catalog.RuntimeDependencies)
+    $runtimeFiles[$folder]=@($runtimeFiles[$folder] | Select-Object -Unique)
+    foreach($name in $runtimeFiles[$folder]) {
         if(-not (Test-Path -LiteralPath (Join-Path $runtime $name) -PathType Leaf)){throw "Missing matching runtime file: $folder/$name"}
     }
 }
@@ -44,12 +52,13 @@ function Copy-Payload([string]$Source,[string]$Relative) {
     if(-not (Test-Path -LiteralPath $parent)){New-Item -ItemType Directory -Path $parent -Force | Out-Null}
     Copy-Item -LiteralPath $Source -Destination $destination -ErrorAction Stop
 }
-$documents=@('README.md','README.zh-CN.md','先看这里_BUSMUST设备接入INCA指南.pdf')
+$documents=@('README.md','README.zh-CN.md','CHANGELOG.md','CHANGELOG.zh-CN.md','先看这里_BUSMUST设备接入INCA指南.pdf')
 foreach($file in $documents) {
     if(-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $file) -PathType Leaf)){throw "Missing required document: $file"}
 }
 foreach($file in @('Manage-SupportPackage.ps1','Install.cmd','Uninstall.cmd','LICENSE','NOTICE','THIRD_PARTY.md')+$documents) { Copy-Payload (Join-Path $PSScriptRoot $file) $file }
 Copy-Payload (Join-Path $NativeComponentRoot 'Register-BMJ2534.ps1') 'scripts/Register-BMJ2534.ps1'
+Copy-Payload $catalogPath 'scripts/Providers.psd1'
 foreach($component in @('op2j2534','isotp-c')) {
     foreach($name in @('LICENSE','NOTICE')) {
         $source=Join-Path $NativeComponentRoot ('third_party/'+$component+'/'+$name)
@@ -58,9 +67,8 @@ foreach($component in @('op2j2534','isotp-c')) {
     }
 }
 foreach($folder in @('x64','Win32')) {
-    $core=if($folder -eq 'x64'){'BMJ2534.dll'}else{'BMJ25332.dll'}
     $destinationFolder=if($folder -eq 'Win32'){'x86'}else{'x64'}
-    foreach($name in @($core,'BMJ2534Endpoint.dll','BMJ2534Config.exe','BMAPI.dll')) { Copy-Payload (Join-Path $RuntimeRoot ($folder+'/'+$name)) ('runtime/'+$destinationFolder+'/'+$name) }
+    foreach($name in $runtimeFiles[$folder]) { Copy-Payload (Join-Path $RuntimeRoot ($folder+'/'+$name)) ('runtime/'+$destinationFolder+'/'+$name) }
 }
 $legalFiles=@('licenses/BMAPI/LICENSE')
 foreach($relative in $legalFiles) {
@@ -75,7 +83,7 @@ foreach($relative in $legalFiles) {
 }
 $files=@(Get-ChildItem -LiteralPath $output -Recurse -File | Sort-Object FullName | ForEach-Object {
     $relative=$_.FullName.Substring($output.Length+1).Replace('\','/')
-    if($relative -like 'runtime/*' -or $relative -in @('Manage-SupportPackage.ps1','Install.cmd','Uninstall.cmd','scripts/Register-BMJ2534.ps1')) {
+    if($relative -like 'runtime/*' -or $relative -in @('Manage-SupportPackage.ps1','Install.cmd','Uninstall.cmd','scripts/Register-BMJ2534.ps1','scripts/Providers.psd1')) {
         if([IO.Path]::GetExtension($relative) -ieq '.dll') {
             [pscustomobject]@{Path=$relative;Sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
         } else {[pscustomobject]@{Path=$relative;Sha256=$null}}
@@ -86,5 +94,4 @@ if($CreateZip) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::CreateFromDirectory($output,$zip,[IO.Compression.CompressionLevel]::Optimal,$false)
 }
-if($volume.AvailableFreeSpace -lt 20GB -or $volume.AvailableFreeSpace/[double]$volume.TotalSize -lt 0.05){throw 'Output volume fell below its free-space threshold.'}
 [pscustomobject]@{Result='CANDIDATE_ASSEMBLED_PENDING_ACCEPTANCE';Directory=$output;Files=$files.Count;Zip=$(if($CreateZip){$zip}else{$null});ManifestSha256=(Get-FileHash -LiteralPath (Join-Path $output 'payload.json') -Algorithm SHA256).Hash} | ConvertTo-Json

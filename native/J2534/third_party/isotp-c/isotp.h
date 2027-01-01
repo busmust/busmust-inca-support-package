@@ -51,7 +51,7 @@ typedef struct IsoTpLink {
     uint32_t            send_arbitration_id;
     uint8_t             tx_dl;
     /* BUSMUST private runtime configuration; no J2534/public BMAPI ABI impact. */
-    uint8_t             address_length, frame_flags, receive_frame_flags;
+    uint8_t             address_length, rx_address_length, frame_flags, receive_frame_flags, fc_padding;
     uint8_t             padding, pad_value, block_size, wft_max, send_pending;
     uint16_t            bs_tx, stmin_tx;
     uint32_t            st_min_us, response_timeout_us, receive_timeout_us;

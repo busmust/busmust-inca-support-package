@@ -41,9 +41,11 @@ struct IsoSession : std::enable_shared_from_this<IsoSession> {
     uint32_t receiveWireTimestamp=0, sendWireTimestamp=0;
     bool receiveWireTimerActive=false, sendWireTimerActive=false;
     IsoSession(IsoTransport* value,const PASSTHRU_MSG& p,const PASSTHRU_MSG& f) : owner(value),pattern(p),flow(f) {
-        const auto capacity=static_cast<uint32_t>(fd(f.ProtocolID) ? 4128-f.DataSize : ISO_CLASSIC_MAX_PDU);
-        isotp_init_link(&link,identifier(f),tx.data(),capacity,rx.data(),capacity);
+        const auto txCapacity=static_cast<uint32_t>(fd(f.ProtocolID) ? 4128-f.DataSize : ISO_CLASSIC_MAX_PDU);
+        const auto rxCapacity=static_cast<uint32_t>(fd(p.ProtocolID) ? 4128-p.DataSize : ISO_CLASSIC_MAX_PDU);
+        isotp_init_link(&link,identifier(f),tx.data(),txCapacity,rx.data(),rxCapacity);
         link.address_length=(f.TxFlags&ISO15765_ADDR_TYPE)!=0;
+        link.rx_address_length=(p.TxFlags&ISO15765_ADDR_TYPE)!=0;
         link.user_send_can_arg=this;
     }
 };
@@ -58,19 +60,23 @@ void IsoTransport::configure(IsoSession& s,const PASSTHRU_MSG& m) {
     l.tx_dl=l.frame_flags ? static_cast<uint8_t>(settings.txDl) : 8;
     s.txFlags=m.TxFlags;
 }
-long IsoTransport::add(unsigned long id,const PASSTHRU_MSG& mask,const PASSTHRU_MSG& pattern,const PASSTHRU_MSG& flow,bool sendFlow) {
+long IsoTransport::add(unsigned long id,const PASSTHRU_MSG& mask,const PASSTHRU_MSG& pattern,const PASSTHRU_MSG& flow,
+                       bool sendFlow,bool logicalAddress) {
     const unsigned long header=4+((pattern.TxFlags&ISO15765_ADDR_TYPE)!=0);
-    if(mask.DataSize!=header || pattern.DataSize!=header || flow.DataSize!=header ||
+    const unsigned long flowHeader=4+((flow.TxFlags&ISO15765_ADDR_TYPE)!=0);
+    if(mask.DataSize!=header || pattern.DataSize!=header || flow.DataSize!=flowHeader ||
        mask.TxFlags!=pattern.TxFlags ||
-       (flow.TxFlags&(CAN_29BIT_ID|ISO15765_ADDR_TYPE))!=(pattern.TxFlags&(CAN_29BIT_ID|ISO15765_ADDR_TYPE)) ||
+       (!logicalAddress && ((flow.TxFlags^pattern.TxFlags)&(ISO15765_ADDR_TYPE|CAN_29BIT_ID))) ||
        (pattern.TxFlags&~(CAN_29BIT_ID|ISO15765_ADDR_TYPE|ISO15765_FRAME_PAD))) return ERR_INVALID_MSG;
     if(!fd(pattern.ProtocolID)) {
-        if(flow.TxFlags!=pattern.TxFlags) return ERR_INVALID_MSG;
+        if(logicalAddress ? (flow.TxFlags&~(CAN_29BIT_ID|ISO15765_ADDR_TYPE|ISO15765_FRAME_PAD))!=0
+                          : flow.TxFlags!=pattern.TxFlags) return ERR_INVALID_MSG;
     } else if(flow.TxFlags&~(CAN_29BIT_ID|ISO15765_ADDR_TYPE|ISO15765_FRAME_PAD|format(pattern.ProtocolID)|brs(pattern.ProtocolID))) return ERR_INVALID_MSG;
     const bool priority=(pattern.TxFlags&CAN_29BIT_ID) && mask.Data[0]==0xE3;
     for(unsigned long i=0;i<header;++i) if(mask.Data[i]!=255 && !(i==0 && priority)) return ERR_INVALID_MSG;
     const auto maximum=(pattern.TxFlags&CAN_29BIT_ID) ? 0x1FFFFFFFUL : 0x7FFUL;
-    if(identifier(pattern)>maximum || identifier(flow)>maximum) return ERR_INVALID_MSG;
+    const auto flowMaximum=(flow.TxFlags&CAN_29BIT_ID) ? 0x1FFFFFFFUL : 0x7FFUL;
+    if(identifier(pattern)>maximum || identifier(flow)>flowMaximum) return ERR_INVALID_MSG;
     for(const auto& item:sessions) {
         const auto& old=*item.second; const bool ignorePriority=priority || old.ignorePriority;
         // The priority mask belongs to the RX pattern; TX IDs remain exact.
@@ -81,10 +87,16 @@ long IsoTransport::add(unsigned long id,const PASSTHRU_MSG& mask,const PASSTHRU_
     }
     if(sessions.size()>=ISO_FLOW_FILTER_LIMIT) return ERR_EXCEEDED_LIMIT;
     auto session=std::make_shared<IsoSession>(this,pattern,flow); session->id=id; session->canSendFlow=sendFlow;
+    if(logicalAddress) session->link.fc_padding=(flow.TxFlags&ISO15765_FRAME_PAD)!=0;
     session->ignorePriority=priority; session->functional=sendFlow && sameHeader(pattern,flow);
     configure(*session,flow); sessions.emplace(id,session); return STATUS_NOERROR;
 }
 bool IsoTransport::contains(unsigned long id) const { return sessions.find(id)!=sessions.end(); }
+bool IsoTransport::receiving() const {
+    return std::any_of(sessions.begin(),sessions.end(),[](const auto& item) {
+        return item.second->link.receive_status==ISOTP_RECEIVE_STATUS_INPROGRESS;
+    });
+}
 void IsoTransport::remove(unsigned long id) {
     auto found=sessions.find(id); if(found==sessions.end()) return;
     auto session=found->second;
@@ -164,7 +176,7 @@ void IsoTransport::collect(IsoSession& s,const PASSTHRU_MSG& frame,bool first) {
     message.DataSize=header+size; message.ExtraDataIndex=message.DataSize;
     // GM uses bit 4 for ERROR_IND; it cannot mark normal data as a padding
     // indication using the base protocol's overlapping bit.
-    if(s.paddingError && !gm(message.ProtocolID)) message.RxStatus|=ISO15765_PADDING_ERROR;
+    if(s.paddingError && !gmIndications && !gm(message.ProtocolID)) message.RxStatus|=ISO15765_PADDING_ERROR;
     if(received.size()<256) received.push_back(message); else overflow=true;
 }
 void IsoTransport::abortReceive(IsoSession& s) {
@@ -178,7 +190,7 @@ void IsoTransport::abortReceive(IsoSession& s) {
 }
 void IsoTransport::receiveError(IsoSession& s,unsigned long code,unsigned long timestamp) {
     if(code==3) abortReceive(s);
-    if(!gm(s.pattern.ProtocolID)) return;
+    if(!gmIndications && !gm(s.pattern.ProtocolID)) return;
     PASSTHRU_MSG indication={}; indication.ProtocolID=s.pattern.ProtocolID; indication.RxStatus=ERROR_IND;
     indication.Timestamp=timestamp; indication.DataSize=4; indication.Data[3]=static_cast<uint8_t>(code);
     if(received.size()<256) received.push_back(indication); else overflow=true;
@@ -193,6 +205,7 @@ void IsoTransport::receive(const PASSTHRU_MSG& frame,uint32_t wireTimestamp) {
         auto& l=s.link; const auto offset=s.pattern.DataSize;
         const auto pci=frame.Data[offset]>>4;
         if(pci>3) continue;
+        if(halfDuplex && sending && pci<3) continue;
         // The core ignores incomplete FCs. They must not renew the wire-time
         // anchor used to decide whether a later valid FC is still timely.
         if(pci==3 && frame.DataSize-offset<3) break;
@@ -240,7 +253,7 @@ void IsoTransport::receive(const PASSTHRU_MSG& frame,uint32_t wireTimestamp) {
         if(pci==1 && l.receive_status==ISOTP_RECEIVE_STATUS_INPROGRESS) {
             PASSTHRU_MSG start=frame; start.RxStatus|=START_OF_MESSAGE|(s.pattern.TxFlags&ISO15765_ADDR_TYPE);
             start.DataSize=offset; start.ExtraDataIndex=0;
-            if(gm(frame.ProtocolID)) {
+            if(gmIndications || gm(frame.ProtocolID)) {
                 const uint32_t needed=offset+l.receive_size;
                 start.Data[offset]=static_cast<uint8_t>(needed>>24); start.Data[offset+1]=static_cast<uint8_t>(needed>>16);
                 start.Data[offset+2]=static_cast<uint8_t>(needed>>8); start.Data[offset+3]=static_cast<uint8_t>(needed);

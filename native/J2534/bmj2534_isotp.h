@@ -33,7 +33,9 @@ struct IsoFrame {
 class IsoTransport {
 public:
     IsoSettings settings;
-    long add(unsigned long id,const PASSTHRU_MSG& mask,const PASSTHRU_MSG& pattern,const PASSTHRU_MSG& flow,bool sendFlow=true);
+    bool halfDuplex=false, gmIndications=false;
+    long add(unsigned long id,const PASSTHRU_MSG& mask,const PASSTHRU_MSG& pattern,const PASSTHRU_MSG& flow,
+             bool sendFlow=true,bool logicalAddress=false);
     bool contains(unsigned long id) const;
     void remove(unsigned long id);
     void clearFilters();
@@ -42,6 +44,7 @@ public:
     long start(const PASSTHRU_MSG& message);
     void receive(const PASSTHRU_MSG& frame,uint32_t wireTimestamp);
     void poll();
+    bool receiving() const;
     const IsoFrame* front() const { return frames.empty() ? nullptr : &frames.front(); }
     void acknowledged(uint32_t timestamp);
     void submitted() { if(!frames.empty()) frames.front().submitted=true; }

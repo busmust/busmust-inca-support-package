@@ -43,6 +43,9 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="bmj2534_endpoint.cpp" />
+    <ClCompile Include="bmj2534_compat05.cpp" />
+    <ClCompile Include="bmj2534_provider_catalog.cpp" />
+    <ClInclude Include="bmj2534_compat05.h" />
     <ClInclude Include="bmj2534.h" />
     <ClInclude Include="bmj2534_private.h" />
     <ResourceCompile Include="bmj2534.rc" />

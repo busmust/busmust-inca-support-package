@@ -1,5 +1,6 @@
 #include "bmj2534_backend.h"
 #include "bmj2534_version.h"
+#include "bmj2534_provider_catalog.h"
 #include <commctrl.h>
 #include <dbt.h>
 #include <shellapi.h>
@@ -11,9 +12,12 @@
 
 namespace {
 const int CHANNEL=1000, REFRESH=1001, STATUS=1002, TERMINATION=1003, FIRMWARE=1006, MODE=1007, VERSIONS=1008;
-const int SAMPLING=1009, NOMINAL=1010, DATA=1011;
+const int SAMPLING=1009, NOMINAL=1010, DATA=1011, BACKEND=1012;
 struct Context {
     bmj::Api api;std::vector<BM_ChannelInfoTypeDef> devices;
+    bmj::BackendCatalog backends;
+    std::wstring backendDraft;
+    bool backendEdited=false;
     bool edited=false,termination=false,autoMode=true,autoTermination=false,validMode=true;std::string draft;
     std::string samplingDevice;
     bool customSampling=false,updatingSampling=false;
@@ -34,6 +38,33 @@ bool writeJson(const std::string& value) {
     if(!output || output==INVALID_HANDLE_VALUE || value.size()>MAXDWORD) return false;
     DWORD written=0;
     return WriteFile(output,value.data(),static_cast<DWORD>(value.size()),&written,nullptr) && written==value.size();
+}
+const std::wstring& runtimeDirectory() {
+    static const auto directory=bmj::adjacentRuntimeDirectory(reinterpret_cast<const void*>(&runtimeDirectory));
+    return directory;
+}
+int reportBackends() {
+    try {
+        const auto catalog=bmj::installedBackends(runtimeDirectory());
+        const auto revision=[](const std::wstring& wide) {
+            const std::string value(wide.begin(),wide.end());
+            return jsonString(value.c_str(),value.size());
+        };
+        const auto* active=catalog.selected();
+        std::string result="{\"schema\":\"busmust-j2534-backends-v1\",\"selected\":";
+        result+=active ? revision(active->revision) : "null";
+        result+=",\"preferred\":"+revision(catalog.preferred)+",\"installed\":[";
+        bool first=true;
+        for(const auto& row:catalog.entries) {
+            if(!first) result+=',';
+            first=false;
+            result+="{\"revision\":"+revision(row.revision)+",\"status\":\""+bmj::backendStatusName(row.status)+"\"}";
+        }
+        return writeJson(result+"]}\n") ? 0 : 1;
+    } catch(...) {
+        writeJson("{\"status\":\"error\",\"message\":\"Cannot inspect installed J2534 providers\"}\n");
+        return 1;
+    }
 }
 int enumerateJson() {
     // Read-only discovery shares the exact provider enumeration/filter logic.
@@ -126,6 +157,18 @@ const BM_ChannelInfoTypeDef* selectedChannel(HWND window,const Context& context)
     const auto index=SendDlgItemMessageW(window,CHANNEL,CB_GETITEMDATA,selected,0);
     return index>=0 && static_cast<size_t>(index)<context.devices.size()?&context.devices[index]:nullptr;
 }
+bool validBackendChoice(HWND window,const Context& context) {
+    const auto index=SendDlgItemMessageW(window,BACKEND,CB_GETCURSEL,0,0);
+    return index<=0 || (static_cast<size_t>(index)<=context.backends.entries.size() &&
+                      context.backends.entries[index-1].status==bmj::BackendStatus::Ready);
+}
+bool backendOnlyChange(const Context& context) {
+    return !context.edited && context.backendEdited && context.backendDraft!=context.backends.preferred;
+}
+void updateSaveButton(HWND window,const Context& context) {
+    const bool hasChannel=context.validMode && (context.autoMode || selectedChannel(window,context));
+    EnableWindow(GetDlgItem(window,IDOK),validBackendChoice(window,context) && (hasChannel || backendOnlyChange(context)));
+}
 void samplingControls(HWND window,Context& context,const BM_ChannelInfoTypeDef* selected) {
     const bool enabled=context.validMode && !context.autoMode && selected;
     if(enabled && context.samplingDevice!=bmj::identity(*selected)) {
@@ -157,13 +200,13 @@ void channelChanged(HWND window,Context& context) {
     }
     SetDlgItemTextW(window,FIRMWARE,firmware.c_str());
     samplingControls(window,context,selectedChannel(window,context));
+    updateSaveButton(window,context);
     if(context.autoMode && context.validMode) {
-        EnableWindow(GetDlgItem(window,IDOK),TRUE);EnableWindow(GetDlgItem(window,TERMINATION),TRUE);
+        EnableWindow(GetDlgItem(window,TERMINATION),TRUE);
         SendDlgItemMessageW(window,TERMINATION,CB_SETCURSEL,context.autoTermination?1:0,0);
         SetDlgItemTextW(window,STATUS,text(context.devices.empty()?327:(context.devices.size()==1?329:328)).c_str());return;
     }
     const auto* selected=selectedChannel(window,context);
-    EnableWindow(GetDlgItem(window,IDOK),context.validMode && selected!=nullptr);
     EnableWindow(GetDlgItem(window,TERMINATION),context.validMode && selected!=nullptr);
     bool enabled=false;
     const bool readable=!selected || bmj::savedTermination(bmj::identity(*selected),enabled);
@@ -178,7 +221,55 @@ void rememberDraft(HWND window,Context& context) {
     context.edited=true;context.draft=selected?bmj::identity(*selected):std::string();
     context.termination=selected && SendDlgItemMessageW(window,TERMINATION,CB_GETCURSEL,0,0)==1;
 }
+void refreshBackends(HWND window,Context& context) {
+    context.backends=bmj::installedBackends(runtimeDirectory());
+    if(!context.backendEdited) context.backendDraft=context.backends.preferred;
+    const auto control=GetDlgItem(window,BACKEND);
+    SendMessageW(control,CB_RESETCONTENT,0,0);
+    auto automatic=text(336);
+    const auto latest=std::find_if(context.backends.entries.begin(),context.backends.entries.end(),[](const bmj::InstalledBackend& item) {
+        return item.status==bmj::BackendStatus::Ready;
+    });
+    if(latest!=context.backends.entries.end()) automatic+=L" ("+latest->revision+L")";
+    SendMessageW(control,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(automatic.c_str()));
+    int display=0;
+    for(size_t i=0;i<context.backends.entries.size();++i) {
+        const auto& backend=context.backends.entries[i];
+        auto label=backend.revision;
+        if(backend.status!=bmj::BackendStatus::Ready)
+            label+=L"  \u2014  "+text(340+static_cast<unsigned>(backend.status));
+        SendMessageW(control,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label.c_str()));
+        if(backend.status==bmj::BackendStatus::Ready && context.backendDraft==backend.revision)
+            display=static_cast<int>(i+1);
+    }
+    if(!display && !context.backendDraft.empty()) {
+        automatic+=L"  \u2014  "+context.backendDraft+L" "+text(348);
+        SendMessageW(control,CB_DELETESTRING,0,0);
+        SendMessageW(control,CB_INSERTSTRING,0,reinterpret_cast<LPARAM>(automatic.c_str()));
+    }
+    SendMessageW(control,CB_SETCURSEL,display,0);
+    EnableWindow(control,!context.backends.entries.empty());
+}
+bool storeBackendDraft(HWND window,Context& context,std::wstring& previous,bool& changed) {
+    if(!context.backendEdited) return true;
+    const auto backends=bmj::installedBackends(runtimeDirectory());
+    if(!context.backendDraft.empty() &&
+       std::none_of(backends.entries.begin(),backends.entries.end(),[&](const bmj::InstalledBackend& entry) {
+           return entry.revision==context.backendDraft && entry.status==bmj::BackendStatus::Ready;
+       })) {
+        refreshBackends(window,context);
+        updateSaveButton(window,context);
+        SetDlgItemTextW(window,STATUS,text(337).c_str());
+        return false;
+    }
+    previous=backends.preferred;
+    changed=context.backendDraft!=previous;
+    if(!changed || bmj::saveBackendRevision(context.backendDraft)) return true;
+    SetDlgItemTextW(window,STATUS,text(316).c_str());
+    return false;
+}
 void refresh(HWND window,Context& context) {
+    refreshBackends(window,context);
     std::string error;
     const bool loaded=context.api.load(error);
     bmj::Selection saved;
@@ -318,7 +409,28 @@ INT_PTR CALLBACK dialog(HWND window,UINT message,WPARAM wParam,LPARAM lParam) {
             return TRUE;
         }
         if(LOWORD(wParam)==REFRESH) { refresh(window,*context); return TRUE; }
+        if(LOWORD(wParam)==BACKEND && HIWORD(wParam)==CBN_SELCHANGE) {
+            const auto index=SendDlgItemMessageW(window,BACKEND,CB_GETCURSEL,0,0);
+            if(index<0 || static_cast<size_t>(index)>context->backends.entries.size()) return TRUE;
+            if(!validBackendChoice(window,*context)) {
+                updateSaveButton(window,*context);
+                SetDlgItemTextW(window,STATUS,text(337).c_str());
+                return TRUE;
+            }
+            context->backendDraft=index ? context->backends.entries[index-1].revision : std::wstring();
+            context->backendEdited=true;
+            updateSaveButton(window,*context);
+            SetDlgItemTextW(window,STATUS,text(338).c_str());
+            return TRUE;
+        }
         if(LOWORD(wParam)==IDOK) {
+            if(!IsWindowEnabled(GetDlgItem(window,IDOK)) || !validBackendChoice(window,*context)) return TRUE;
+            std::wstring previousBackend;
+            bool changedBackend=false;
+            if(backendOnlyChange(*context)) {
+                if(storeBackendDraft(window,*context,previousBackend,changedBackend)) EndDialog(window,IDOK);
+                return TRUE;
+            }
             if(!context->validMode)return TRUE;
             const auto term=SendDlgItemMessageW(window,TERMINATION,CB_GETCURSEL,0,0);
             if(term!=0 && term!=1) return TRUE;
@@ -343,7 +455,11 @@ INT_PTR CALLBACK dialog(HWND window,UINT message,WPARAM wParam,LPARAM lParam) {
                     refresh(window,*context); SetDlgItemTextW(window,STATUS,text(314).c_str()); return TRUE;
                 }
             }
-            if(!bmj::saveSelection(choice)) { SetDlgItemTextW(window,STATUS,text(316).c_str()); return TRUE; }
+            if(!storeBackendDraft(window,*context,previousBackend,changedBackend)) return TRUE;
+            if(!bmj::saveSelection(choice)) {
+                if(changedBackend) bmj::saveBackendRevision(previousBackend);
+                SetDlgItemTextW(window,STATUS,text(316).c_str()); return TRUE;
+            }
             EndDialog(window,IDOK); return TRUE;
         }
         if(LOWORD(wParam)==IDCANCEL) { EndDialog(window,IDCANCEL); return TRUE; }
@@ -377,16 +493,15 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR command,int) {
         writeJson("{\"status\":\"error\",\"message\":\"Cannot parse command line\"}\n");
         return 1;
     }
-    bool enumeration=false;
-    for(int i=1;i<argumentCount;++i)
-        enumeration=enumeration || wcscmp(arguments[i],L"--enumerate-json")==0;
+    const bool enumeration=argumentCount>=2 && !wcscmp(arguments[1],L"--enumerate-json");
+    const bool providers=argumentCount>=2 && !wcscmp(arguments[1],L"--providers-json");
     LocalFree(arguments);
-    if(enumeration) {
+    if(enumeration || providers) {
         if(argumentCount!=2) {
-            writeJson("{\"status\":\"error\",\"message\":\"Use --enumerate-json without other arguments\"}\n");
+            writeJson("{\"status\":\"error\",\"message\":\"Use a single discovery option\"}\n");
             return 1;
         }
-        return enumerateJson();
+        return providers ? reportBackends() : enumerateJson();
     }
     selectLanguage(command);
     INITCOMMONCONTROLSEX controls={sizeof(controls),ICC_STANDARD_CLASSES}; InitCommonControlsEx(&controls);

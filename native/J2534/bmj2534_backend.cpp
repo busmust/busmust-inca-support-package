@@ -165,8 +165,7 @@ bool saveSelection(const Selection& value) {
     RegCloseKey(key);
     return result==ERROR_SUCCESS;
 }
-bool Api::load(std::string& error) {
-    if (initialized) return true;
+bool Api::bindCompanion(std::string& error) {
     const std::wstring directory = moduleDirectory();
     if (directory.empty()) { error = "Cannot locate the BMJ2534 module directory"; return false; }
     // Resolve the exact companion; never load a working-directory DLL.
@@ -180,16 +179,49 @@ bool Api::load(std::string& error) {
     BIND(termination, BM_SetTerminalRegister); BIND(getTermination, BM_GetTerminalRegister);
     BIND(clear, BM_ClearBufferEx); BIND(clearAll, BM_ClearBuffer); BIND(status, BM_GetStatus); BIND(timestamp, BM_GetTimestamp);
     BIND(recoverBusOff, BM_RecoverBusOff);
+#ifdef BMJ2534_API_0500
+    BIND(cancelWrite, BM_CancelWrite);
+#else
+    cancelWrite=reinterpret_cast<decltype(cancelWrite)>(GetProcAddress(module,"BM_CancelWrite"));
+#endif
+    getNotification=reinterpret_cast<decltype(getNotification)>(GetProcAddress(module,"BM_GetNotification"));
+    control=reinterpret_cast<decltype(control)>(GetProcAddress(module,"BM_Control"));
     BIND(version, BM_GetVersion);
 #undef BIND
-    const BM_StatusTypeDef result = init();
-    if (result != BM_ERROR_OK) { error = "BM_Init failed"; unload(); return false; }
-    initialized = true;
     return true;
 }
+bool Api::load(std::string& error) {
+    if(initialized) return true;
+    if(!bindCompanion(error)) return false;
+    // The revision DLLs can be loaded independently. Coordinate Init/UnInit
+    // only among clients of this exact loaded BMAPI image in this process.
+    wchar_t key[96]={};
+    swprintf_s(key,L"Local\\BMJ2534.Api.%lu.%p",GetCurrentProcessId(),static_cast<void*>(module));
+    const std::wstring prefix(key);
+    lifetimeMutex=CreateMutexW(nullptr,FALSE,(prefix+L".lock").c_str());
+    lifetimeMapping=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(LONG),(prefix+L".users").c_str());
+    if(lifetimeMapping) runtimeUsers=static_cast<LONG*>(MapViewOfFile(lifetimeMapping,FILE_MAP_WRITE,0,0,sizeof(LONG)));
+    if(!lifetimeMutex || !runtimeUsers) { error="Cannot acquire BMAPI lifetime state"; unload(); return false; }
+    const DWORD wait=WaitForSingleObject(lifetimeMutex,INFINITE);
+    if(wait!=WAIT_OBJECT_0 && wait!=WAIT_ABANDONED) { error="Cannot lock BMAPI lifetime state"; unload(); return false; }
+    const auto result=*runtimeUsers ? BM_ERROR_OK : init();
+    if(result==BM_ERROR_OK) { ++*runtimeUsers; initialized=true; }
+    ReleaseMutex(lifetimeMutex);
+    if(!initialized) { error="BM_Init failed"; unload(); }
+    return initialized;
+}
 void Api::unload() {
-    if (initialized && uninit) uninit();
-    initialized = false;
+    if(initialized) {
+        const DWORD wait=WaitForSingleObject(lifetimeMutex,INFINITE);
+        if(wait==WAIT_OBJECT_0 || wait==WAIT_ABANDONED) {
+            if(--*runtimeUsers==0) uninit();
+            ReleaseMutex(lifetimeMutex);
+        }
+        initialized=false;
+    }
+    if(runtimeUsers) { UnmapViewOfFile(runtimeUsers); runtimeUsers=nullptr; }
+    if(lifetimeMapping) { CloseHandle(lifetimeMapping); lifetimeMapping=nullptr; }
+    if(lifetimeMutex) { CloseHandle(lifetimeMutex); lifetimeMutex=nullptr; }
     if (module) FreeLibrary(module);
     module = nullptr;
 }

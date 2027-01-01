@@ -40,7 +40,7 @@ static uint8_t isotp_is_valid_can_dl(uint8_t length) { return (uint8_t)(length =
 
 /* Figure 9 checks CAN_DL before processing PCI or changing receive state. */
 int isotp_validate_receive_frame(const IsoTpLink* link, const uint8_t* data, uint8_t len) {
-    const uint8_t can_dl = (uint8_t)(len + link->address_length);
+    const uint8_t can_dl = (uint8_t)(len + link->rx_address_length);
     if (len < 2 || can_dl > ISO_TP_MAX_CAN_FRAME_SIZE || !isotp_is_valid_can_dl(can_dl)) { return ISOTP_RET_LENGTH; }
 
     if ((data[0] >> 4) == ISOTP_PCI_TYPE_SINGLE) {
@@ -50,8 +50,8 @@ int isotp_validate_receive_frame(const IsoTpLink* link, const uint8_t* data, uin
         }
         /* Larger SFs use the escape byte and the smallest CAN FD DLC that
          * holds the PDU (ISO 15765-2:2016 Table 13). */
-        if (compact_length || data[1] <= ISOTP_CAN_DL_CLASSIC - 1u - link->address_length || data[1] > len - 2u ||
-            isotp_ceil_can_dl((uint8_t)(data[1] + 2u + link->address_length)) != can_dl) { return ISOTP_RET_LENGTH; }
+        if (compact_length || data[1] <= ISOTP_CAN_DL_CLASSIC - 1u - link->rx_address_length || data[1] > len - 2u ||
+            isotp_ceil_can_dl((uint8_t)(data[1] + 2u + link->rx_address_length)) != can_dl) { return ISOTP_RET_LENGTH; }
         return ISOTP_RET_OK;
     }
     if ((data[0] >> 4) == ISOTP_PCI_TYPE_FIRST_FRAME) {
@@ -62,7 +62,7 @@ int isotp_validate_receive_frame(const IsoTpLink* link, const uint8_t* data, uin
             size = ((uint32_t)data[2] << 24) | ((uint32_t)data[3] << 16) | ((uint32_t)data[4] << 8) | data[5];
             if (size <= 4095u) { return ISOTP_RET_LENGTH; }
         }
-        return size > ISOTP_SF_MAX_PAYLOAD(can_dl) - link->address_length ? ISOTP_RET_OK : ISOTP_RET_LENGTH;
+        return size > ISOTP_SF_MAX_PAYLOAD(can_dl) - link->rx_address_length ? ISOTP_RET_OK : ISOTP_RET_LENGTH;
     }
     if ((data[0] >> 4) == ISOTP_PCI_TYPE_CONSECUTIVE_FRAME) {
         uint32_t remaining, capacity;
@@ -72,7 +72,7 @@ int isotp_validate_receive_frame(const IsoTpLink* link, const uint8_t* data, uin
         if (len > link->rx_dl || (remaining > capacity && len != link->rx_dl) ||
             (remaining < capacity ? remaining : capacity) > len - 1u) { return ISOTP_RET_LENGTH; }
         if (remaining <= capacity && can_dl > ISOTP_CAN_DL_CLASSIC &&
-            isotp_ceil_can_dl((uint8_t)(remaining + 1u + link->address_length)) != can_dl) { return ISOTP_RET_LENGTH; }
+            isotp_ceil_can_dl((uint8_t)(remaining + 1u + link->rx_address_length)) != can_dl) { return ISOTP_RET_LENGTH; }
         return ISOTP_RET_OK;
     }
     return ISOTP_RET_LENGTH;
@@ -168,11 +168,11 @@ static int isotp_send_flow_control(IsoTpLink* link, uint8_t flow_status, uint8_t
     message.as.flow_control.STmin = isotp_us_to_st_min(st_min_us);
 
     /* send message */
-    /* FC uses a full 8-byte wire frame even when the concurrent data transfer
-     * has a larger FD TX_DL; its frame format comes from the received PDU. */
+    /* FC uses its own padding policy independently of the sender's TX_DL.
+     * Its frame format comes from the received PDU. */
     IsoTpLink fc_config = *link;
     fc_config.tx_dl = 8;
-    fc_config.padding = 1;
+    fc_config.padding = link->fc_padding;
     size = isotp_pad_frame(&fc_config, &message, 3);
 
     ret = isotp_user_send_can(link->send_arbitration_id, message.as.data_array.ptr, size
@@ -368,7 +368,7 @@ static int isotp_receive_first_frame(IsoTpLink* link, IsoTpCanMessage* message, 
     /* first frames are sent using the full frame length of the sender, which
      * determines the frame length of the following consecutive frames (RX_DL)
      */
-    if (len + link->address_length < ISOTP_CAN_DL_CLASSIC || !isotp_is_valid_can_dl((uint8_t)(len + link->address_length))) {
+    if (len + link->rx_address_length < ISOTP_CAN_DL_CLASSIC || !isotp_is_valid_can_dl((uint8_t)(len + link->rx_address_length))) {
         isotp_user_debug("First frame should be a full CAN frame of at least 8 bytes in length.");
         return ISOTP_RET_LENGTH;
     }
@@ -387,7 +387,7 @@ static int isotp_receive_first_frame(IsoTpLink* link, IsoTpCanMessage* message, 
     }
 
     /* should not use multiple frame transmition */
-    if (payload_length <= (ISOTP_SF_MAX_PAYLOAD(len + link->address_length) - link->address_length)) {
+    if (payload_length <= (ISOTP_SF_MAX_PAYLOAD(len + link->rx_address_length) - link->rx_address_length)) {
         isotp_user_debug("Should not use multiple frame transmission.");
         return ISOTP_RET_LENGTH;
     }
@@ -561,8 +561,8 @@ void isotp_on_can_message(IsoTpLink* link, const uint8_t* data, uint8_t len) {
     IsoTpCanMessage message;
     int             ret;
 
-    if (len < 2 || len + link->address_length > ISO_TP_MAX_CAN_FRAME_SIZE ||
-        !isotp_is_valid_can_dl((uint8_t)(len + link->address_length))) { return; }
+    if (len < 2 || len + link->rx_address_length > ISO_TP_MAX_CAN_FRAME_SIZE ||
+        !isotp_is_valid_can_dl((uint8_t)(len + link->rx_address_length))) { return; }
     if ((data[0] >> 4) <= ISOTP_PCI_TYPE_CONSECUTIVE_FRAME && isotp_validate_receive_frame(link, data, len) != ISOTP_RET_OK) { return; }
 
     memcpy(message.as.data_array.ptr, data, len);
@@ -831,6 +831,7 @@ void isotp_init_link(IsoTpLink* link, uint32_t sendid, uint8_t* sendbuf, uint32_
     link->pad_value = 0; link->block_size = 0; link->wft_max = 0;
     link->bs_tx = 0xFFFF; link->stmin_tx = 0xFFFF;
     link->response_timeout_us = 1000000; link->receive_timeout_us = 1000000;
+    link->fc_padding = 1;
 
 #ifdef ISO_TP_TRANSMIT_COMPLETE_CALLBACK
     link->tx_done_cb     = NULL;

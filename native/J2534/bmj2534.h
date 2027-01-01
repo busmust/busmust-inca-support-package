@@ -54,4 +54,33 @@ long WINAPI PassThruGetLastError(char*);
 long WINAPI PassThruIoctl(unsigned long, unsigned long, void*, void*);
 #ifdef __cplusplus
 }
+namespace bmj {
+constexpr unsigned long ISO15765_LOGICAL=0x200;
+#pragma pack(push,1)
+struct Iso15765Descriptor {
+    unsigned long localFlags, remoteFlags;
+    unsigned char localAddress[5], remoteAddress[5];
+};
+#pragma pack(pop)
+static_assert(sizeof(Iso15765Descriptor)==18,"05.00 ISO 15765 descriptor ABI");
+long connectPhysicalChannel(unsigned long device, unsigned long protocol, unsigned long flags,
+                            unsigned long rate, unsigned long* channel, bool applicationRecovery, unsigned long initialDataRate, bool deferPins=false,
+                            bool listenOnly=false);
+long busOn(unsigned long channel);
+long startPeriodicMessage(unsigned long channel, PASSTHRU_MSG* message, unsigned long* id,
+                          unsigned long interval, unsigned long handle);
+long startPeriodicMessage05(unsigned long channel, PASSTHRU_MSG& message, unsigned long* id,
+                            unsigned long interval, unsigned long handle);
+long stopPeriodicMessage05(unsigned long channel, unsigned long id);
+// Private BUSMUST options used only by the INCA ABI adapter. The public
+// 05.00 entry point keeps its standard descriptor and flags.
+enum CompatIsoOption : unsigned long { IgnoreRxPriority=1, ReceiveOnly=2, GmIndications=4, LegacyFlowFilter=8, TransmitOnly=16 };
+long connectLogicalChannel(unsigned long parent, unsigned long protocol, unsigned long flags,
+                           const Iso15765Descriptor* descriptor, unsigned long* output, unsigned long compat=0);
+long disconnectLogicalChannel(unsigned long id);
+long queueMessage05(unsigned long channel, PASSTHRU_MSG& message, unsigned long handle, unsigned long* count, bool exclusiveWrite);
+long readMessage05(unsigned long channel, PASSTHRU_MSG& message, unsigned long& handle, unsigned long* count, unsigned long timeout, bool preserveOverflow);
+long cancelMessage05(unsigned long channel, unsigned long handle);
+long logicalIoctl(unsigned long channel, unsigned long operation, SCONFIG_LIST* parameters, bool& handled);
+}
 #endif

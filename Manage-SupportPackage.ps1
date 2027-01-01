@@ -12,38 +12,62 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell.Utility.psd1') -ErrorAction Stop
 Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Management/Microsoft.PowerShell.Management.psd1') -ErrorAction Stop
-function Registered-InstallRoot {
-    $roots=New-Object 'Collections.Generic.List[string]'
-    foreach($arch in @('x64','x86')) {
+$catalogRelative='scripts/Providers.psd1'
+$catalogPath=Join-Path $PSScriptRoot $catalogRelative
+if(-not (Test-Path -LiteralPath $catalogPath -PathType Leaf)){throw 'Missing support package provider declarations.'}
+if((Get-Item -LiteralPath $catalogPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Provider declarations must be a regular file.'}
+$catalog=Import-PowerShellDataFile -LiteralPath $catalogPath
+$revisions=@($catalog.Providers.Keys | Sort-Object { [version]$_ })
+$architectures=@('x64','x86')
+$providerCount=$revisions.Count*$architectures.Count
+
+function Get-ProviderRegistrations {
+    foreach($arch in $architectures) {
         $view=if($arch -eq 'x64'){[Microsoft.Win32.RegistryView]::Registry64}else{[Microsoft.Win32.RegistryView]::Registry32}
         $base=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,$view)
         try {
-            $key=$base.OpenSubKey('SOFTWARE\PassThruSupport.04.04\BUSMUST - BMJ2534',$false)
-            if(-not $key){continue}
+            $software=$base.OpenSubKey('SOFTWARE')
+            if(-not $software){continue}
             try {
-                $library=[string]$key.GetValue('FunctionLibrary')
-                $suffix='\runtime\'+$arch+'\BMJ2534Endpoint.dll'
-                if(-not $library){
-                    $library=[string]$key.GetValue('ConfigApplication')
-                    $suffix='\runtime\'+$arch+'\BMJ2534Config.exe'
-                }
-                # Registration can stop between individual value writes. A
-                # complete sibling entry or the default pending installation
-                # supplies the root; Build-Plan validates the partial owner.
-                if(-not $library){continue}
-                if($key.GetValue('Vendor') -notin @($null,'BUSMUST') -or -not [IO.Path]::IsPathRooted($library) -or
-                   -not $library.EndsWith($suffix,[StringComparison]::OrdinalIgnoreCase)) {
-                    throw "Existing $arch BUSMUST provider has an unrecognized installation path: $library"
-                }
-                $root=[IO.Path]::GetFullPath($library.Substring(0,$library.Length-$suffix.Length)).TrimEnd('\','/')
-                if($roots.Count -and $roots[0] -ne $root) {
-                    throw "BUSMUST x86/x64 providers belong to different directories: $($roots[0]); $root. Repair or uninstall those installations before installing again."
-                }
-                $roots.Add($root)
-            } finally {$key.Dispose()}
+                $revisionKeys=@($software.GetSubKeyNames() | Where-Object {$_ -match '^PassThruSupport\.[0-9]+\.[0-9]+$'})
+            } finally {$software.Dispose()}
+            foreach($revisionKey in $revisionKeys) {
+                $keyPath='SOFTWARE\'+$revisionKey+'\BUSMUST - BMJ2534'
+                $key=$base.OpenSubKey($keyPath,$false)
+                if(-not $key){continue}
+                try {
+                    [pscustomobject]@{
+                        Architecture=$arch;View=$view;KeyPath=$keyPath;Revision=$revisionKey.Substring('PassThruSupport.'.Length)
+                        Owner=$key.GetValue('BUSMUSTInstallationId');Vendor=$key.GetValue('Vendor')
+                        Library=$key.GetValue('FunctionLibrary',$null,'DoNotExpandEnvironmentNames')
+                        Config=$key.GetValue('ConfigApplication',$null,'DoNotExpandEnvironmentNames')
+                    }
+                } finally {$key.Dispose()}
+            }
         } finally {$base.Dispose()}
     }
-    if($roots.Count){return $roots[0]}
+}
+function Registered-InstallRoot {
+    $root=$null
+    foreach($entry in @(Get-ProviderRegistrations)) {
+        $id=[guid]::Empty
+        if(-not [guid]::TryParse([string]$entry.Owner,[ref]$id) -or $id -eq [guid]::Empty){continue}
+        $library=if($entry.Library){$entry.Library}else{$entry.Config}
+        # Partial registrations without paths are recovered via a sibling
+        # or the default directory's pending installation.
+        if(-not $library){continue}
+        $providerSuffix='\\runtime\\'+$entry.Architecture+'\\[^\\/:]+\.(dll|exe)$'
+        if($entry.Vendor -notin @($null,'BUSMUST') -or -not [IO.Path]::IsPathRooted($library) -or
+           $library -notmatch $providerSuffix) {
+            throw "Existing BUSMUST provider has an unrecognized installation path: $library"
+        }
+        $found=[IO.Path]::GetFullPath($library.Substring(0,$library.Length-$Matches[0].Length)).TrimEnd('\','/')
+        if($root -and $root -ne $found) {
+            throw "BUSMUST providers belong to different directories: $root; $found. Repair or uninstall those installations before installing again."
+        }
+        $root=$found
+    }
+    return $root
 }
 if(-not $InstallRoot) {
     # Installed entry points operate on their own instance. A malformed local
@@ -103,7 +127,7 @@ function Write-JsonAtomic([string]$Path,$Value) {
 function File-Hash([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
 function Test-DllPayload([string]$Relative) { [IO.Path]::GetExtension($Relative) -ieq '.dll' }
 function Test-InstallPayload([string]$Relative) {
-    $Relative -eq 'payload.json' -or $Relative -like 'runtime/*' -or $Relative -in @('Manage-SupportPackage.ps1','Install.cmd','Uninstall.cmd','scripts/Register-BMJ2534.ps1')
+    $Relative -eq 'payload.json' -or $Relative -like 'runtime/*' -or $Relative -in @('Manage-SupportPackage.ps1','Install.cmd','Uninstall.cmd','scripts/Register-BMJ2534.ps1',$catalogRelative)
 }
 function Assert-Unlocked([string]$Path) {
     $handle=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
@@ -131,9 +155,48 @@ function Test-OwnedFileHash($State,[string]$Relative,[string]$Hash) {
     if($State.PSObject.Properties['PreviousFiles']){$records+=@($State.PreviousFiles)}
     return @($records|Where-Object {$_.Path -eq $Relative -and $_.Sha256 -eq $Hash}).Count -gt 0
 }
-function Native-Registration([string]$Operation,[string]$Architecture,[guid]$InstallationId) {
+function Native-Registration([string]$Operation,[string]$Architecture,[guid]$InstallationId,[string]$Revision) {
     $folder=if($Architecture -eq 'x64'){'x64'}else{'x86'}
-    & (Join-Path $PSScriptRoot 'scripts/Register-BMJ2534.ps1') -Action $Operation -Architecture $Architecture -RuntimeDirectory (Join-Path $install ('runtime/'+$folder)) -InstallationId $InstallationId
+    & (Join-Path $PSScriptRoot 'scripts/Register-BMJ2534.ps1') -Action $Operation -Architecture $Architecture -Revision $Revision -RuntimeDirectory (Join-Path $install ('runtime/'+$folder)) -InstallationId $InstallationId
+}
+function Get-RetiredRegistrations($State) {
+    if(-not $State){return}
+    $known=@($State.Files)
+    if($State.PSObject.Properties['PreviousFiles']){$known+=@($State.PreviousFiles)}
+    foreach($entry in @(Get-ProviderRegistrations)) {
+        if($entry.Revision -in $revisions -or $entry.Owner -ne $State.InstallationId){continue}
+        $paths=@(@($entry.Library,$entry.Config) | Where-Object {$_})
+        if($entry.Vendor -ne 'BUSMUST' -or -not $paths.Count){throw 'Cannot verify ownership of obsolete provider.'}
+        foreach($path in $paths) {
+            $ownedFiles=@($known | Where-Object {
+                $_.Path -like ('runtime/'+$entry.Architecture+'/*') -and (Child-Path $install $_.Path) -eq $path
+            })
+            if(-not $ownedFiles.Count -or ((Test-Path -LiteralPath $path) -and
+               -not (Test-OwnedFileHash $State $ownedFiles[0].Path (File-Hash $path)))) {
+                throw "Preserve obsolete provider whose runtime ownership changed: $path"
+            }
+        }
+        $entry
+    }
+}
+function Remove-RetiredRegistrations($Entries) {
+    foreach($entry in $Entries) {
+        $base=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,$entry.View)
+        try {
+            $key=$base.OpenSubKey($entry.KeyPath,$false)
+            if(-not $key){continue}
+            try {
+                if($key.GetValue('BUSMUSTInstallationId') -ne $entry.Owner -or $key.GetValue('Vendor') -ne $entry.Vendor -or
+                   $key.GetValue('FunctionLibrary',$null,'DoNotExpandEnvironmentNames') -ne $entry.Library -or
+                   $key.GetValue('ConfigApplication',$null,'DoNotExpandEnvironmentNames') -ne $entry.Config) {
+                    throw 'Obsolete provider changed since ownership verification.'
+                }
+            } finally {$key.Dispose()}
+            $base.DeleteSubKeyTree($entry.KeyPath,$false)
+            $remaining=$base.OpenSubKey($entry.KeyPath,$false)
+            if($remaining){$remaining.Dispose();throw 'Obsolete provider removal failed readback.'}
+        } finally {$base.Dispose()}
+    }
 }
 function Remove-LegacyRegistrations($State,[switch]$CheckOnly) {
     if(-not $State -or -not $State.PSObject.Properties['Bindings']) {return}
@@ -186,11 +249,12 @@ function Build-Plan {
     Assert-NoReparse $install
     $state=Read-State
     if($state){Remove-LegacyRegistrations $state -CheckOnly}
+    $retired=@(Get-RetiredRegistrations $state)
     if($Action -eq 'Uninstall' -and -not $state) { throw 'The support package is not installed.' }
     if($Action -eq 'Uninstall') {
         # Check every provider before removing any registry entry or file.
-        foreach($arch in @('x64','x86')) { Native-Registration 'Check' $arch ([guid]$state.InstallationId) | Out-Null }
-        return [pscustomobject]@{State=$state;ChangesRequired=$true}
+        foreach($arch in $architectures) { foreach($rev in $revisions) { Native-Registration 'Check' $arch ([guid]$state.InstallationId) $rev | Out-Null } }
+        return [pscustomobject]@{State=$state;RetiredRegistrations=$retired;ChangesRequired=$true}
     }
     $payloadPath=Join-Path $PSScriptRoot 'payload.json'
     $payload=Read-Json $payloadPath
@@ -209,10 +273,15 @@ function Build-Plan {
         # Non-DLL hashes record ownership/update state, not package integrity admission.
         $files.Add($file.Path,[pscustomobject]@{Path=$file.Path;Sha256=$sourceHash;Source=$source})
     }
-    $requiredFiles=@('Manage-SupportPackage.ps1','Install.cmd','Uninstall.cmd','scripts/Register-BMJ2534.ps1')
-    foreach($folder in @('x64','x86')) {
-        $core=if($folder -eq 'x64'){'BMJ2534.dll'}else{'BMJ25332.dll'}
-        foreach($name in @($core,'BMJ2534Endpoint.dll','BMJ2534Config.exe','BMAPI.dll')){$requiredFiles+='runtime/'+$folder+'/'+$name}
+    $requiredFiles=@('Manage-SupportPackage.ps1','Install.cmd','Uninstall.cmd','scripts/Register-BMJ2534.ps1',$catalogRelative)
+    $providerProjects=@($catalog.DirectLoadProjects)+@(foreach($provider in $catalog.Providers.Values){$provider.Library;$provider.Dependencies})
+    if(-not $providerProjects.Count -or @($providerProjects | Where-Object {$_ -notin $catalog.Builds.Project}).Count){
+        throw 'Provider declarations refer to an unknown build project.'
+    }
+    foreach($arch in $architectures) {
+        $runtimeFiles=@($catalog.Builds | Where-Object {$_.Project -in $providerProjects} |
+            ForEach-Object {$_[$arch]})+@($catalog.ConfigApplication)+@($catalog.RuntimeDependencies)
+        foreach($name in $runtimeFiles){$requiredFiles+='runtime/'+$arch+'/'+$name}
     }
     foreach($required in $requiredFiles){if(-not $files.ContainsKey($required)){throw "Missing required payload hash: $required"}}
     $files.Add('payload.json',[pscustomobject]@{Path='payload.json';Sha256=(File-Hash $payloadPath);Source=$payloadPath})
@@ -230,13 +299,15 @@ function Build-Plan {
         $copy.Add($file)
     }
     $registrations=New-Object 'Collections.Generic.List[object]'
-    foreach($arch in @('x64','x86')) {
-        $check=Native-Registration 'Check' $arch $id
-        if($check.ChangesRequired) { $registrations.Add([pscustomobject]@{Architecture=$arch}) }
+    foreach($arch in $architectures) {
+        foreach($rev in $revisions) {
+            $check=Native-Registration 'Check' $arch $id $rev
+            if($check.ChangesRequired) { $registrations.Add([pscustomobject]@{Architecture=$arch;Revision=$rev}) }
+        }
     }
     if(-not $state -and (Test-Path -LiteralPath $install) -and @(Get-ChildItem -LiteralPath $install -Recurse -File -Force | Select-Object -First 1).Count) { throw 'A new installation requires a dedicated directory without existing files.' }
     $shortcuts=@(Shortcut-Plan $state)
-    [pscustomobject]@{State=$state;InstallationId=$id;Files=@($files.Values | Sort-Object Path);CopyFiles=@($copy.ToArray());Registrations=@($registrations.ToArray());Shortcuts=$shortcuts;ChangesRequired=($copy.Count -gt 0 -or $registrations.Count -gt 0 -or @($shortcuts|Where-Object ChangesRequired).Count -gt 0 -or -not $state -or (Test-Path -LiteralPath $pendingPath))}
+    [pscustomobject]@{State=$state;InstallationId=$id;Files=@($files.Values | Sort-Object Path);CopyFiles=@($copy.ToArray());Registrations=@($registrations.ToArray());RetiredRegistrations=$retired;Shortcuts=$shortcuts;ChangesRequired=($copy.Count -gt 0 -or $registrations.Count -gt 0 -or $retired.Count -gt 0 -or @($shortcuts|Where-Object ChangesRequired).Count -gt 0 -or -not $state -or (Test-Path -LiteralPath $pendingPath))}
 }
 function Elevation-ResultPath([string]$RequestId,[string]$ParentResultPath) {
     if($RequestId -notmatch '^[0-9a-f]{32}$'){throw 'Invalid elevated-operation request ID.'}
@@ -309,8 +380,8 @@ if($ElevationRequestId) {
 }
 try {
 $plan=Build-Plan
-if($Action -eq 'Plan') { [pscustomobject]@{Action=$Action;InstallRoot=$install;ChangesRequired=$plan.ChangesRequired;ProviderCount=2;FilesToCopy=$plan.CopyFiles.Count;RegistryEntriesToUpdate=$plan.Registrations.Count} | ConvertTo-Json;return }
-if(-not $plan.ChangesRequired) { [pscustomobject]@{Result='NO_CHANGES';InstallRoot=$install;ProviderCount=2} | ConvertTo-Json;return }
+if($Action -eq 'Plan') { [pscustomobject]@{Action=$Action;InstallRoot=$install;ChangesRequired=$plan.ChangesRequired;ProviderCount=$providerCount;FilesToCopy=$plan.CopyFiles.Count;RegistryEntriesToUpdate=$plan.Registrations.Count;RegistryEntriesToRemove=$plan.RetiredRegistrations.Count} | ConvertTo-Json;return }
+if(-not $plan.ChangesRequired) { [pscustomobject]@{Result='NO_CHANGES';InstallRoot=$install;ProviderCount=$providerCount} | ConvertTo-Json;return }
 if(-not (Require-Administrator)){return}
 $mutex=New-Object Threading.Mutex($false,'Global\BUSMUST.INCA.J2534.Installation')
 $held=$false
@@ -342,7 +413,8 @@ try {
             }
         }
         Remove-LegacyRegistrations $plan.State
-        foreach($arch in @('x64','x86')) { Native-Registration 'Remove' $arch ([guid]$plan.State.InstallationId) | Out-Null }
+        Remove-RetiredRegistrations $plan.RetiredRegistrations
+        foreach($arch in $architectures) { foreach($rev in $revisions) { Native-Registration 'Remove' $arch ([guid]$plan.State.InstallationId) $rev | Out-Null } }
         $expectedLinks=@(Expected-Shortcuts)
         if($plan.State.PSObject.Properties['Shortcuts']) {
             foreach($link in @($plan.State.Shortcuts)) {
@@ -389,9 +461,14 @@ try {
         if((Test-DllPayload $file.Path) -and (File-Hash $temporary) -ne $file.Sha256){throw 'Staged DLL hash differs.'}
         if(Test-Path -LiteralPath $destination){[IO.File]::Replace($temporary,$destination,[NullString]::Value)}else{[IO.File]::Move($temporary,$destination)}
     }
-    foreach($entry in $plan.Registrations) { Native-Registration 'Install' $entry.Architecture $plan.InstallationId | Out-Null }
-    foreach($arch in @('x64','x86')) { if((Native-Registration 'Check' $arch $plan.InstallationId).ChangesRequired){throw 'Installed registration readback failed.'} }
+    foreach($entry in $plan.Registrations) { Native-Registration 'Install' $entry.Architecture $plan.InstallationId $entry.Revision | Out-Null }
+    foreach($arch in $architectures) {
+        foreach($rev in $revisions) {
+            if((Native-Registration 'Check' $arch $plan.InstallationId $rev).ChangesRequired){throw "Installed registration readback failed for $arch $rev."}
+        }
+    }
     foreach($file in $plan.Files) { if((Test-DllPayload $file.Path) -and (File-Hash (Child-Path $install $file.Path)) -ne $file.Sha256){throw 'Installed DLL readback failed.'} }
+    Remove-RetiredRegistrations $plan.RetiredRegistrations
     Remove-LegacyRegistrations $state
     $obsoletePreserved=@()
     foreach($file in @($state.Files|Where-Object {$_.Path -notin @($plan.Files.Path)})) {
@@ -423,7 +500,7 @@ try {
     $state.PreviousFiles=@()
     Write-JsonAtomic $statePath $state
     Remove-Item -LiteralPath $pendingPath -Force
-    [pscustomobject]@{Result='INSTALLED';InstallRoot=$install;ProviderCount=2;FilesCopied=$plan.CopyFiles.Count;RegistryEntriesUpdated=$plan.Registrations.Count;PreservedObsoleteFiles=@($obsoletePreserved|ForEach-Object {$_.Path})} | ConvertTo-Json
+    [pscustomobject]@{Result='INSTALLED';InstallRoot=$install;ProviderCount=$providerCount;FilesCopied=$plan.CopyFiles.Count;RegistryEntriesUpdated=$plan.Registrations.Count;PreservedObsoleteFiles=@($obsoletePreserved|ForEach-Object {$_.Path})} | ConvertTo-Json
 } finally { if($held){$mutex.ReleaseMutex()};$mutex.Dispose() }
 } catch { $elevatedError=$_;throw }
 finally {
